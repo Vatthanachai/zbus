@@ -152,6 +152,9 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 FieldCode::UnixFDs => {
                     fields.unix_fds = Some(u32::try_from(value).map_err(V::Error::custom)?)
                 }
+                FieldCode::Invalid => return Err(V::Error::custom("header field with the code 0")),
+                // (RUSTSEC-2026-0724, see FORK.md)
+                FieldCode::Unknown => {}
             }
         }
 

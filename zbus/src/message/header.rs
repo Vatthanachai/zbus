@@ -113,10 +113,16 @@ pub enum Flags {
 pub struct PrimaryHeader {
     endian_sig: EndianSig,
     msg_type: Type,
+    #[serde(deserialize_with = "known_flags")]
     flags: BitFlags<Flags>,
     protocol_version: u8,
     body_len: u32,
     serial_num: NonZeroU32,
+}
+
+/// The flags known here: the specification asks to ignore the others (RUSTSEC-2026-0724, see FORK.md).
+fn known_flags<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BitFlags<Flags>, D::Error> {
+    <u8 as Deserialize>::deserialize(deserializer).map(BitFlags::from_bits_truncate)
 }
 
 impl PrimaryHeader {
@@ -366,5 +372,38 @@ mod tests {
         assert_eq!(h.unix_fds(), Some(12));
 
         Ok(())
+    }
+
+    /// RUSTSEC-2026-0724: such a message used to be an error, which closed the connection.
+    #[test]
+    fn unknown_field_or_flag_is_ignored() {
+        use crate::message::Message;
+        use zvariant::{Endian, serialized};
+
+        // A signal with the member `C`, the path and interface it needs, and a string field of the given code.
+        let read = |flags: u8, code: u8| {
+            let mut fields = vec![];
+            for (code, signature, text) in [(1, b'o', "/a"), (2, b's', "a.B"), (3, b's', "C"), (code, b's', "x")] {
+                fields.resize(fields.len().next_multiple_of(8), 0);
+                fields.extend([code, 1, signature, 0]);
+                fields.extend((text.len() as u32).to_le_bytes());
+                fields.extend(text.as_bytes());
+                fields.push(0);
+            }
+            let mut bytes = vec![b'l', 4, flags, 1, 0, 0, 0, 0, 1, 0, 0, 0];
+            bytes.extend((fields.len() as u32).to_le_bytes());
+            bytes.extend(fields);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            let data = serialized::Data::new(bytes, serialized::Context::new_dbus(Endian::Little, 0));
+            // SAFETY: the bytes are made above and carry no file descriptors.
+            unsafe { Message::from_bytes(data) }
+        };
+        for (flags, code) in [(1, 200), (1, 10), (0x81, 255), (0xF9, 200)] {
+            let message = read(flags, code).unwrap();
+            assert_eq!(message.header().member().unwrap(), "C");
+            assert_eq!(message.primary_header().flags().bits(), 1);
+        }
+        // The specification makes 0 an invalid code.
+        assert!(read(1, 0).is_err());
     }
 }
